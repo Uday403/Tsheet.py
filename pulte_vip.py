@@ -7,6 +7,7 @@ from copy import copy
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, quote
 
 from openpyxl import load_workbook
 
@@ -151,13 +152,10 @@ def _record_value(record: dict[str, str], *names: str) -> str:
 def clear_old_template_data(workbook) -> None:
     if PRISMA_SHEET in workbook.sheetnames:
         sheet = workbook[PRISMA_SHEET]
-        for row in sheet.iter_rows(
-            min_row=1,
-            max_row=max(sheet.max_row, 1),
-            min_col=1,
-            max_col=max(sheet.max_column, 57),
-        ):
-            for cell in row:
+        # The Prisma template has formatting near Excel's last row.
+        # Visit instantiated cells only, preserving the sparse worksheet.
+        for cell in sheet._cells.values():
+            if cell.value is not None:
                 cell.value = None
 
     if TRAFFIC_SHEET in workbook.sheetnames:
@@ -719,6 +717,11 @@ def _region_from_prisma_dma_token(
     # Normalize each underscore-delimited placement segment while preserving
     # the ability to recognize values such as "FM FL".
     segment_norms = {_normalize(part) for part in parts if _clean(part)}
+
+    if _normalize(business_division) == "southeastflorida":
+        for token, region in (("wpbfl", "palm beach"), ("mffl", "Miami-Ft. Lauderdale")):
+            if token in segment_norms and _lookup_code(tracking, "Region", region):
+                return region
 
     # Also collect individual word tokens for placements where DMA/state are
     # separated differently.
@@ -1481,7 +1484,7 @@ def match_landing_url(
     scored.sort(reverse=True, key=lambda x: x[0])
 
     if scored and scored[0][0] > 0:
-        if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        if len({url for score, url in scored if score == scored[0][0]}) > 1:
             return ""
         return scored[0][1]
 
@@ -1592,6 +1595,9 @@ def build_cmp_code(
     if warnings:
         return "", warnings
 
+    if not community_suffix and "marketwide" not in _normalize(content_value):
+        return "", ["Community ID missing for community-specific CMP content."]
+
     content_code = codes["Content"]
 
     # Content codes in the workbook (e.g. PUL/CEN/DW) do not all carry -_-.
@@ -1620,15 +1626,19 @@ def build_cmp_code(
 
 
 def _append_cmp(url: str, cmp_code: str) -> str:
-    if not url or not cmp_code:
+    if not url:
         return ""
 
-    # Avoid double-appending CMP when a complete tracked URL is supplied.
-    if re.search(r"[?&]cmp=", url, flags=re.IGNORECASE):
+    parts = urlsplit(url)
+    if any(key.lower() == "cmp" and value for key, value in parse_qsl(parts.query)):
         return url
-
-    separator = "&" if "?" in url else "?"
-    return f"{url}{separator}cmp={cmp_code}"
+    if not cmp_code:
+        return ""
+    if any(key.lower() == "cmp" for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        query = re.sub(r"(?i)(^|&)cmp=(?=&|$)", lambda m: m.group(1) + "cmp=" + quote(cmp_code, safe=""), parts.query)
+    else:
+        query = (parts.query + "&" if parts.query else "") + "cmp=" + quote(cmp_code, safe="")
+    return urlunsplit(parts._replace(query=query))
 
 
 # ---------------------------------------------------------------------------
@@ -1712,6 +1722,9 @@ def populate_traffic_sheet(
             supplier_name,
         )
 
+        missing = [field for field in ("division", "ad_campaign", "community", "dimension") if not parsed[field]]
+        if missing:
+            warnings.append(f"Traffic_Doc H{output_row}: incomplete ad name (missing {', '.join(missing)}). Placement: {placement_name}")
         ad_name = build_ad_name(parsed)
         creative_name = match_creative(creative_names, parsed)
 
