@@ -144,7 +144,7 @@ def _record_value(record: dict[str, str], *names: str) -> str:
     normalized = {_normalize(k): v for k, v in record.items()}
     for name in names:
         value = normalized.get(_normalize(name))
-        if value is not None:
+        if _clean(value):
             return _clean(value)
     return ""
 
@@ -577,6 +577,24 @@ def _division_from_placement(
         "national": ("National", "National"),
     }
 
+    # The structured division immediately before the brand is authoritative.
+    parts = _split_placement(placement_name)
+    brand_tokens = {"pulte", "delwebb", "centex", "divosta", "wieland",
+                    "johnwieland", "americanwest"}
+    for index in range(1, len(parts)):
+        if _normalize(parts[index]) not in brand_tokens:
+            continue
+        candidate = parts[index - 1]
+        key = _normalize(candidate)
+        if key == "coastalcarolina":
+            key = "coastalcarolinas"
+        if key in hierarchy_aliases:
+            official, business = hierarchy_aliases[key]
+            if _lookup_code(tracking, "Division", official):
+                return official, business
+        if _lookup_code(tracking, "Division", candidate) and key != "choosevalue":
+            return candidate, candidate
+
     for alias, (tracking_division, business_division) in sorted(
         hierarchy_aliases.items(),
         key=lambda item: len(item[0]),
@@ -717,6 +735,28 @@ def _region_from_prisma_dma_token(
     # Normalize each underscore-delimited placement segment while preserving
     # the ability to recognize values such as "FM FL".
     segment_norms = {_normalize(part) for part in parts if _clean(part)}
+
+    # The SEM tab groups Orlando/Daytona under North Florida, whereas
+    # Prisma uses Central Florida. Match the explicit DMA token, not the
+    # inconsistent division label. All target categories are workbook-backed.
+    exact_dma_rules = {
+        "centralflorida": {"orlfl": "orlando", "ordfl": "orlando"},
+        "northflorida": {"orlfl": "orlando", "ordfl": "orlando", "jaxfl": "jacksonville"},
+        "northeastflorida": {"jaxfl": "jacksonville"},
+        "raleigh": {"ralnc": "raleigh", "gbonc": "Greensboro-High Point-Winston Salem NC"},
+        "eastcarolina": {"flosc": "myrtle beach", "wlmnc": "wilmington"},
+        "coastalcarolinas": {"cscsc": "charleston", "savga": "savannah"},
+        "centraltexas": {"austx": "austin"},
+    }
+    region_candidates = {
+        exact_dma_rules.get(_normalize(business_division), {})[token]
+        for token in segment_norms
+        if token in exact_dma_rules.get(_normalize(business_division), {})
+    }
+    if len(region_candidates) == 1:
+        region = next(iter(region_candidates))
+        if _lookup_code(tracking, "Region", region):
+            return region
 
     if _normalize(business_division) == "southeastflorida":
         for token, region in (("wpbfl", "palm beach"), ("mffl", "Miami-Ft. Lauderdale")):
@@ -1034,6 +1074,9 @@ def _campaign_from_placement(
         if official and _lookup_code(tracking, "Campaign", official):
             return official
 
+        if candidate_norm != "choosevalue" and _lookup_code(tracking, "Campaign", candidate):
+            return candidate
+
         # Also allow an exact official Campaign category after Brand.
         for row in tracking.get("Campaign", []):
             category = _clean(row.get("category"))
@@ -1229,6 +1272,9 @@ def parse_pulte_placement(
             positional_campaign = parts[brand_index + 1]
         if brand_index + 2 < len(parts):
             community = parts[brand_index + 2]
+    # Confirmed spelling variant in the supplied workbook, same community ID.
+    if community_id == "210942" and _normalize(community) == "heartfordterrace":
+        community = "Hartford Terrace"
 
     return {
         "placement_name": placement_name,
@@ -1456,13 +1502,19 @@ def match_landing_url(
         line_norm = _normalize(item["line"])
         url_norm = _normalize(item["url"])
 
+        # Explicit community IDs take priority over brand/region hints.
+        # A URL for another community must never be used as a fallback.
+        ids = set(re.findall(r"(?<!\d)\d{5,7}(?!\d)", urlsplit(item["url"]).path))
+        ids.update(re.findall(r"(?<!\d)\d{5,7}(?!\d)", item["label"]))
+        if community_id and ids and community_id not in ids:
+            continue
         score = 0
 
         if placement_norm and placement_norm in line_norm:
             score += 1000
         if ad_norm and ad_norm in line_norm:
             score += 900
-        if community_id and community_id in item["line"]:
+        if community_id and community_id in ids:
             score += 800
         if brand_norm and brand_norm in label_norm:
             score += 500
@@ -1484,12 +1536,23 @@ def match_landing_url(
     scored.sort(reverse=True, key=lambda x: x[0])
 
     if scored and scored[0][0] > 0:
+        # For multiple candidate URLs, require actual placement, ad, ID or
+        # community evidence rather than selecting by a shared brand alone.
+        best_score, best_url = scored[0]
+        if len(url_rows) > 1 and community_id and best_score < 800:
+            matched = [
+                item for item in url_rows if item["url"] == best_url
+                and parsed["community"]
+                and _normalize(parsed["community"]) in _normalize(item["line"])
+            ]
+            if not matched:
+                return ""
         if len({url for score, url in scored if score == scored[0][0]}) > 1:
             return ""
         return scored[0][1]
 
     # One supplied URL may safely apply to all.
-    if len(url_rows) == 1:
+    if len(url_rows) == 1 and scored:
         return url_rows[0]["url"]
 
     # Multiple URLs with no unique taxonomy match -> do not guess.
@@ -1633,7 +1696,7 @@ def _append_cmp(url: str, cmp_code: str) -> str:
     if any(key.lower() == "cmp" and value for key, value in parse_qsl(parts.query)):
         return url
     if not cmp_code:
-        return ""
+        return url
     if any(key.lower() == "cmp" for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
         query = re.sub(r"(?i)(^|&)cmp=(?=&|$)", lambda m: m.group(1) + "cmp=" + quote(cmp_code, safe=""), parts.query)
     else:
@@ -1722,6 +1785,10 @@ def populate_traffic_sheet(
             supplier_name,
         )
 
+        if not parsed["dimension"]:
+            parsed["dimension"] = _find_dimension(
+                _record_value(record, "Ad size", "Tag size", "Dimensions")
+            )
         missing = [field for field in ("division", "ad_campaign", "community", "dimension") if not parsed[field]]
         if missing:
             warnings.append(f"Traffic_Doc H{output_row}: incomplete ad name (missing {', '.join(missing)}). Placement: {placement_name}")
@@ -1734,10 +1801,11 @@ def populate_traffic_sheet(
             _load_tracking_data(),
         )
 
-        landing_url = match_landing_url(
-            url_rows,
-            parsed,
-            ad_name,
+        # A row-specific Prisma click-through URL is an explicit match.
+        supplied_url = _record_value(record, "Click through URL", "Click-through URL")
+        landing_url = (
+            supplied_url if re.match(r"^https?://[^\s]+$", supplied_url, re.I)
+            else match_landing_url(url_rows, parsed, ad_name)
         )
 
         cmp_code, cmp_warnings = build_cmp_code(
@@ -1747,6 +1815,13 @@ def populate_traffic_sheet(
         )
 
         final_url = _append_cmp(landing_url, cmp_code)
+        if landing_url and not any(
+            key.lower() == "cmp" and value.strip()
+            for key, value in parse_qsl(urlsplit(final_url).query)
+        ):
+            cmp_warnings.append(
+                "Landing URL retained without CMP; resolve tracking mapping before trafficking."
+            )
 
         placement_id = (
             _record_value(record, "Ad server ID")
