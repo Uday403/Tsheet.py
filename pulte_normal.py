@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterable
 
 from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
+from urllib.parse import unquote, urlsplit
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -17,6 +17,31 @@ MASTER_TEMPLATE = BASE_DIR / "master_template.xlsm"
 PRISMA_SHEET = "Prisma Export - Paste as values"
 TRAFFIC_SHEET = "Traffic_Doc"
 ROTATION_SHEET = "Multi-Ad or Creative Rotation"
+
+
+BRAND_ALIASES = {
+    # Put the more specific sub-brands first. Creative files can still
+    # begin with a generic PLT/Pulte account prefix.
+    "Centex": {"centex", "ctx"},
+    "Del Webb": {"delwebb", "dwb"},
+    "DiVosta": {"divosta"},
+    "John Wieland": {"johnwieland"},
+    "Wieland": {"wieland"},
+    "Pulte": {"pulte", "pult", "plt"},
+}
+
+
+def _detect_brand_from_text(text: str) -> str:
+    normalized = _normalize(text)
+    if not normalized:
+        return ""
+
+    for brand, aliases in BRAND_ALIASES.items():
+        for alias in aliases:
+            if _normalize(alias) in normalized:
+                return brand
+
+    return ""
 
 TRAFFIC_HEADER_ROW = 6
 TRAFFIC_FIRST_DATA_ROW = 7
@@ -174,7 +199,7 @@ def paste_prisma_export(
     _clear_sheet_values(
         sheet,
         min_row=1,
-        max_row=max(sheet.max_row, 5000),
+        max_row=sheet.max_row,
         min_col=1,
         max_col=max(sheet.max_column, 60),
     )
@@ -190,7 +215,7 @@ def paste_prisma_export(
 
 def _find_dimension(text: str) -> str:
     match = re.search(
-        r"(?<!\d)(\d{2,4})\s*[xX]\s*(\d{2,4})(?!\d)",
+        r"(?<!\d)(\d{1,4})\s*[xX×]\s*(\d{1,4})(?!\d)",
         _clean(text),
     )
     return f"{match.group(1)}x{match.group(2)}" if match else ""
@@ -273,76 +298,143 @@ def _creative_file_names(creative_files: Iterable) -> list[str]:
     ]
 
 
-def _creative_score(
-    creative_name: str,
-    placement_name: str,
-) -> int:
-    parsed = _parse_pulte_placement(placement_name)
-    normalized_creative = _normalize(creative_name)
-    score = 0
-
-    weighted_values = (
-        (parsed["community_id"], 30),
-        (parsed["community"], 22),
-        (parsed["dimension"], 20),
-        (parsed["division"], 6),
-        (parsed["brand"], 4),
-    )
-
-    for value, weight in weighted_values:
-        normalized_value = _normalize(value)
-        if normalized_value and normalized_value in normalized_creative:
-            score += weight
-
-    for word in re.split(r"\W+", parsed["community"].lower()):
-        if len(word) >= 4 and word in creative_name.lower():
-            score += 4
-
-    return score
+def _keys(text: str) -> set[str]:
+    """Contiguous whole words, allowing SpringBranchPreserve or Spring-Branch-Preserve."""
+    words = re.findall(r"[a-z0-9]+", unquote(text).lower())
+    return {"".join(words[i:j]) for i in range(len(words))
+            for j in range(i + 1, min(i + 14, len(words)) + 1)}
 
 
-def match_creative(
-    creative_names: list[str],
-    placement_name: str,
-) -> str:
-    if not creative_names:
+def _community_keys(parsed):
+    name = _normalize(parsed["community"])
+    keys = {name} if name else set()
+    brand = _normalize(parsed["brand"])
+    if name.startswith(brand) and len(name) > len(brand) + 2:
+        keys.add(name[len(brand):])
+    return keys
+
+
+def _brand(text):
+    # PLT26 is an account prefix shared by multiple brands.
+    words = set(re.findall(r"[a-z]+", text.lower()))
+    for code, brand in (("ctx", "Centex"), ("cen", "Centex"),
+                        ("dwb", "Del Webb"), ("pul", "Pulte")):
+        if code in words:
+            return brand
+    return _detect_brand_from_text(re.sub(r"(?i)\bplt\d+", "", text))
+
+
+def _ids(text):
+    return set(re.findall(r"(?<!\d)\d{5,7}(?!\d)", text))
+
+
+def _unique_best(scores):
+    if not scores:
         return ""
+    best = max(scores.values())
+    winners = [key for key, score in scores.items() if score == best]
+    return winners[0] if len(winners) == 1 else ""
 
-    ranked = sorted(
-        (
-            (_creative_score(name, placement_name), name)
-            for name in creative_names
-        ),
-        key=lambda item: (item[0], item[1]),
-        reverse=True,
-    )
 
-    return ranked[0][1] if ranked[0][0] > 0 else ""
+_SIZE_TOKEN = re.compile(r"(?<!\d)(\d{1,4})\s*[xX×]\s*(\d{1,4})(?!\d)")
+
+
+def _creative_identity(placement_name):
+    parsed = _parse_pulte_placement(placement_name)
+    parts = _placement_parts(placement_name)
+    market = ""
+    for part in parts:
+        match = re.fullmatch(r"([A-Z]{2,5})\s+[A-Z]{2}", part)
+        if match:
+            market = match[1].lower()
+    return tuple(parsed.values()) + (market,)
+
+
+def _creative_score(creative_name: str, placement_name: str) -> int:
+    """Compare complete community fields. Never search for a partial name."""
+    parsed = _parse_pulte_placement(placement_name)
+    stem = Path(creative_name).stem
+    sizes = list(_SIZE_TOKEN.finditer(stem))
+    if len(sizes) != 1 or _find_dimension(stem) != parsed["dimension"]:
+        return -1
+    suffix = stem[sizes[0].end():].strip("_ -")
+    if suffix and not re.fullmatch(r"(?i)(?:(?:r|rev|v|version)?\d+|final|backup)(?:[_ -]+(?:r|rev|v)?\d+)*", suffix):
+        return -1
+    brand = _brand(stem)
+    if brand and brand != parsed["brand"]:
+        return -1
+    cid = parsed["community_id"]
+    ids = _ids(stem)
+    if ids and ids != {cid}:
+        return -1
+    market = _creative_identity(placement_name)[-1]
+    # PLT26_Q4_[brand_]HOU_Community_Size[_revision]
+    fields = [_normalize(x) for x in stem[:sizes[0].start()].split("_") if x]
+    if market in fields:
+        fields = fields[fields.index(market) + 1:]
+    elif re.match(r"(?i)^plt\d+_q[1-4]_", stem) and market:
+        return -1
+    aliases = {_normalize(a) for a in BRAND_ALIASES[parsed["brand"]]}
+    aliases.update({"Centex": {"cen"}, "Pulte": {"pul"}}.get(parsed["brand"], set()))
+    metadata = aliases | {cid, _normalize(parsed["division"]), ""}
+    campaign = _normalize(parsed["campaign"])
+    for token in fields:
+        if token in {"hu", "heavyup", "go", "sustaining"}:
+            if token != campaign and {token, campaign} != {"hu", "heavyup"}:
+                return -1
+            metadata.add(token)
+    fields = [x for x in fields if x not in metadata]
+    name = "".join(fields)
+    if name and name not in _community_keys(parsed):
+        return -1
+    if not name and cid not in ids:
+        return -1
+    return 1 + 100 * (cid in ids) + 5 * bool(brand)
+
+
+def match_creative(creative_names: list[str], placement_name: str) -> str:
+    scores = {}
+    for name in creative_names:
+        score = _creative_score(name, placement_name)
+        if score > 0:
+            scores[name] = score
+    return _unique_best(scores)
+
+
+def _placement_with_size(record):
+    placement = record["Placement Name"]
+    size = _find_dimension(_header_value(record, "Tag size", "Ad size"))
+    if size and not _find_dimension(placement):
+        return placement + "_" + size
+    return placement
+
+
+def _creative_assignments(records, files):
+    """Reuse a file across targeting rows only for the same ad and community ID."""
+    groups = {}
+    for record in records:
+        placement = _placement_with_size(record)
+        groups.setdefault(_creative_identity(placement), placement)
+    owners = {}
+    choices = {}
+    for identity, placement in groups.items():
+        for name in files:
+            score = _creative_score(name, placement)
+            if score > 0:
+                owners.setdefault(name.casefold(), set()).add(identity)
+                choices.setdefault(identity, {})[name] = score
+    return {key: _unique_best({file: score for file, score in candidates.items()
+                               if len(owners[file.casefold()]) == 1})
+            for key, candidates in choices.items()}
 
 
 def _parse_complete_urls(text: str) -> list[str]:
-    """
-    Accepts:
-      - one complete URL per line
-      - placement<TAB>URL
-      - ad name<TAB>URL
-      - community ID<TAB>URL
-
-    The URL is never modified.
-    """
-    urls: list[str] = []
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if line:
-            urls.append(line)
-
-    return urls
+    return [line.strip() for line in (text or "").splitlines() if line.strip()]
 
 
 def _extract_url(line: str) -> str:
-    match = re.search(r"https?://\S+", line)
-    return match.group(0).rstrip(",;") if match else ""
+    match = re.search(r'https?://[^\s"<>]+', line, re.I)
+    return match.group(0) if match else ""
 
 
 def match_complete_url(
@@ -352,59 +444,57 @@ def match_complete_url(
     placement_index: int,
     total_placements: int,
 ) -> str:
+    """Use original URL bytes as supplied. Never assign by row order."""
     parsed = _parse_pulte_placement(placement_name)
-
-    community_id = parsed["community_id"]
-    normalized_placement = _normalize(placement_name)
-    normalized_ad_name = _normalize(ad_name)
-
-    # First: mapped line containing placement/ad/community ID.
+    cid = parsed["community_id"]
+    names = _community_keys(parsed)
+    scores = {}
     for line in url_lines:
         url = _extract_url(line)
         if not url:
             continue
-
-        normalized_line = _normalize(line)
-
-        if community_id and community_id in line:
-            return url
-        if normalized_ad_name and normalized_ad_name in normalized_line:
-            return url
-        if normalized_placement and normalized_placement in normalized_line:
-            return url
-
-    # Second: community words embedded in URL.
-    community_words = [
-        word.lower()
-        for word in re.split(r"\W+", parsed["community"])
-        if len(word) >= 4
-    ]
-
-    for line in url_lines:
-        url = _extract_url(line)
-        lowered_url = url.lower()
-
-        if url and community_words and all(
-            word in lowered_url
-            for word in community_words
-        ):
-            return url
-
-    # Third: same number of URLs and placements = map by order.
-    extracted_urls = [
-        _extract_url(line)
-        for line in url_lines
-        if _extract_url(line)
-    ]
-
-    if len(extracted_urls) == total_placements:
-        return extracted_urls[placement_index]
-
-    # Fourth: only one URL supplied = apply to all.
-    if len(extracted_urls) == 1:
-        return extracted_urls[0]
-
-    return ""
+        label = _normalize(line.split(url, 1)[0])
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname
+        except ValueError:
+            continue
+        if not host or re.search(r'https?://', line.split(url, 1)[1], re.I):
+            continue
+        brand = _brand(host)
+        if brand and brand != parsed["brand"]:
+            continue
+        path = unquote(parts.path)
+        # Ignore unrelated numeric campaign parameters.
+        ids = set(re.findall(r'(?i)(?:^|[-/])(\d{5,7})(?=[/.\-]|$)', path))
+        ids.update(re.findall(
+            r'(?i)(?:CEN|CTX|DWB|PUL|PLT|DIV|community[_-]?id=)(\d{5,7})(?!\d)',
+            unquote(parts.query)))
+        if cid and ids and ids != {cid}:
+            continue
+        if label:
+            if label == _normalize(placement_name):
+                score = 100
+            elif label == _normalize(ad_name):
+                score = 90
+            elif label == cid:
+                score = 80
+            elif label in names:
+                score = 70
+            elif label in ("all", "allplacements") and not ids:
+                score = 1
+            else:
+                continue
+        elif cid in ids:
+            score = 60
+        elif names & _keys(path):
+            score = 50
+        elif total_placements == 1 and len(url_lines) == 1 and not ids:
+            score = 1
+        else:
+            continue
+        scores[url] = max(score, scores.get(url, 0))
+    return _unique_best(scores)
 
 
 def _copy_row_style(
@@ -439,7 +529,7 @@ def _clear_old_traffic_rows(sheet) -> None:
     _clear_sheet_values(
         sheet,
         min_row=TRAFFIC_FIRST_DATA_ROW,
-        max_row=max(sheet.max_row, 5000),
+        max_row=sheet.max_row,
         min_col=1,
         max_col=max(sheet.max_column, TRAFFIC_LAST_COLUMN),
     )
@@ -454,7 +544,7 @@ def _clear_rotation_sheet(workbook) -> None:
     _clear_sheet_values(
         sheet,
         min_row=2,
-        max_row=max(sheet.max_row, 5000),
+        max_row=sheet.max_row,
         min_col=1,
         max_col=max(sheet.max_column, 10),
     )
@@ -614,6 +704,7 @@ def populate_pulte_normal(
     _clear_rotation_sheet(workbook)
 
     creative_names = _creative_file_names(creative_files)
+    assignments = _creative_assignments(records, creative_names)
     url_lines = _parse_complete_urls(complete_urls_text)
     warnings: list[str] = []
 
@@ -621,6 +712,9 @@ def populate_pulte_normal(
         traffic_row = TRAFFIC_FIRST_DATA_ROW + index
         prisma_row = int(record["_source_excel_row"])
         placement_name = record["Placement Name"]
+        tag_size = _find_dimension(_header_value(record, "Tag size", "Ad size"))
+        if tag_size and not _find_dimension(placement_name):
+            placement_name += "_" + tag_size
 
         # Restore the template formatting.
         for column in range(1, TRAFFIC_LAST_COLUMN + 1):
@@ -645,13 +739,13 @@ def populate_pulte_normal(
 
         # Manual columns.
         ad_name = build_ad_name(placement_name)
-        creative_name = match_creative(
-            creative_names,
-            placement_name,
-        )
+        creative_name = assignments.get(_creative_identity(placement_name), "")
+        if tag_size and _find_dimension(placement_name) != tag_size:
+            creative_name = ""
+            warnings.append(f"K{traffic_row}: Prisma tag size conflicts with placement size.")
         complete_url = match_complete_url(
             url_lines=url_lines,
-            placement_name=placement_name,
+            placement_name=record["Placement Name"],
             ad_name=ad_name,
             placement_index=index,
             total_placements=len(records),
@@ -665,7 +759,7 @@ def populate_pulte_normal(
 
         if not creative_name:
             warnings.append(
-                f"No creative matched: {placement_name}"
+                f"K{traffic_row}: Missing or ambiguous creative for {ad_name} — {placement_name}"
             )
         else:
             placement_dimension = _find_dimension(placement_name)
@@ -685,7 +779,7 @@ def populate_pulte_normal(
 
         if not complete_url:
             warnings.append(
-                f"No complete URL/UTM matched: {placement_name}"
+                f"P{traffic_row}: Missing or ambiguous URL for {ad_name} — {placement_name}"
             )
 
     return warnings
@@ -698,6 +792,11 @@ def generate_normal_pulte_tsheet(
 ) -> tuple[bytes, list[str]]:
     """
     Entry point used by Tsheet.py.
+
+    Paste one complete URL per line. For explicit mapping, put a community
+    ID, ad name or placement name before a tab and the URL. Use ALL followed
+    by a tab for a deliberately shared generic URL. Review warnings before use.
+    
 
     Normal Pulte rules:
       - Uses the same master_template.xlsm as every other account.
