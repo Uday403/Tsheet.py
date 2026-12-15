@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import zipfile
 import io
 import re
 from copy import copy
@@ -291,11 +292,42 @@ def build_ad_name(placement_name: str) -> str:
 
 
 def _creative_file_names(creative_files: Iterable) -> list[str]:
-    return [
-        Path(file.name).name
-        for file in creative_files
-        if getattr(file, "name", None)
-    ]
+    """Read names only. Keep dimensioned HTML5 ZIP creatives as single assets."""
+    names = []
+    if hasattr(creative_files, "read"):
+        creative_files = [creative_files]
+    for file in creative_files or []:
+        raw = getattr(file, "name", file if isinstance(file, str) else "")
+        name = Path(str(raw).replace(chr(92), "/")).name
+        if not name:
+            continue
+        if not name.lower().endswith(".zip") or _find_dimension(name):
+            names.append(name)
+            continue
+        if not hasattr(file, "read"):
+            raise ValueError(f"Upload the JPGs inside {name} individually.")
+        position = file.tell()
+        try:
+            file.seek(0)
+            with zipfile.ZipFile(file) as archive:
+                members = []
+                for info in archive.infolist():
+                    path = Path(info.filename.replace(chr(92), "/"))
+                    if info.is_dir() or any(part.startswith(".") or part == "__MACOSX"
+                                            for part in path.parts):
+                        continue
+                    if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".zip", ".mp4"}:
+                        members.append(path.name)
+                if not members:
+                    raise ValueError(f"No supported creative files found in {name}.")
+                if len(set(x.casefold() for x in members)) != len(members):
+                    raise ValueError(f"Duplicate filenames in {name}. Upload the intended versions separately.")
+                names.extend(members)
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"Cannot read {name}. Upload the creatives individually.") from exc
+        finally:
+            file.seek(position)
+    return names
 
 
 def _keys(text: str) -> set[str]:
@@ -370,8 +402,16 @@ def _creative_score(creative_name: str, placement_name: str) -> int:
     market = _creative_identity(placement_name)[-1]
     # PLT26_Q4_[brand_]HOU_Community_Size[_revision]
     fields = [_normalize(x) for x in stem[:sizes[0].start()].split("_") if x]
-    if market in fields:
-        fields = fields[fields.index(market) + 1:]
+    # NCO identifies the Northeast Corridor division, spanning NY and PHL.
+    # Require a complete community or ID match below, even for division files.
+    accepted = {market} if market else set()
+    if _normalize(parsed["division"]) == "northeastcorridor":
+        accepted.add("nco")
+        if ({"ny", "phl"} & set(fields)) - accepted:
+            return -1
+    codes = [i for i, field in enumerate(fields) if field in accepted]
+    if codes:
+        fields = fields[codes[-1] + 1:]
     elif re.match(r"(?i)^plt\d+_q[1-4]_", stem) and market:
         return -1
     aliases = {_normalize(a) for a in BRAND_ALIASES[parsed["brand"]]}
@@ -708,6 +748,8 @@ def populate_pulte_normal(
     url_lines = _parse_complete_urls(complete_urls_text)
     warnings: list[str] = []
 
+    if not creative_names:
+        warnings.append("No creative filenames received. Upload the individual files or a ZIP bundle.")
     for index, record in enumerate(records):
         traffic_row = TRAFFIC_FIRST_DATA_ROW + index
         prisma_row = int(record["_source_excel_row"])
